@@ -1,30 +1,151 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import logging
+import os
+import random
 from dataclasses import dataclass
 from enum import Enum
-import random
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import discord
 from discord.abc import Messageable
 import yt_dlp
+from yt_dlp.utils import DownloadError, std_headers
+
+logger = logging.getLogger(__name__)
 
 
-YTDL_OPTIONS = {
+DEFAULT_HEADERS = dict(std_headers)
+DEFAULT_HEADERS.setdefault("Accept-Language", os.getenv("YTDL_ACCEPT_LANGUAGE", "en-US,en;q=0.9"))
+
+YTDL_BASE_OPTIONS: Dict[str, Any] = {
     "format": "bestaudio/best",
     "noplaylist": False,
     "quiet": True,
     "default_search": "auto",
     "extract_flat": "in_playlist",
-    "source_address": "0.0.0.0",
+    "source_address": os.getenv("YTDL_SOURCE_ADDRESS", "0.0.0.0"),
+    "http_headers": DEFAULT_HEADERS,
 }
+
+STREAM_YTDL_BASE_OPTIONS: Dict[str, Any] = {**YTDL_BASE_OPTIONS, "extract_flat": False}
+
+YTDL_BLOCKING_HINTS: Tuple[str, ...] = (
+    "sign in to confirm you're not a bot",
+    "press and hold",
+    "confirm you’re not a bot",
+    "confirm you're not a bot",
+    "http error 429",
+)
+
+YTDL_CLIENT_SEQUENCE: Tuple[str, ...] = tuple(
+    client.strip().lower()
+    for client in os.getenv("YTDL_CLIENT_SEQUENCE", "android,ios,default").split(",")
+    if client.strip()
+)
+
+_YTDL_INSTANCE_CACHE: Dict[Tuple[str, bool], yt_dlp.YoutubeDL] = {}
+
+
+def _android_headers() -> Dict[str, str]:
+    version = os.getenv("YTDL_ANDROID_CLIENT_VERSION", "19.25.34")
+    headers = dict(std_headers)
+    headers.update(
+        {
+            "User-Agent": os.getenv(
+                "YTDL_ANDROID_USER_AGENT",
+                f"com.google.android.youtube/{version} (Linux; U; Android 13) gzip",
+            ),
+            "X-YouTube-Client-Name": "3",
+            "X-YouTube-Client-Version": version,
+            "Accept-Language": os.getenv("YTDL_ACCEPT_LANGUAGE", "en-US,en;q=0.9"),
+        }
+    )
+    return headers
+
+
+def _ios_headers() -> Dict[str, str]:
+    version = os.getenv("YTDL_IOS_CLIENT_VERSION", "19.23.3")
+    headers = dict(std_headers)
+    headers.update(
+        {
+            "User-Agent": os.getenv(
+                "YTDL_IOS_USER_AGENT",
+                f"com.google.ios.youtube/{version} (iPhone14,2; iOS 17.5.1; gzip)",
+            ),
+            "X-YouTube-Client-Name": "5",
+            "X-YouTube-Client-Version": version,
+            "Accept-Language": os.getenv("YTDL_ACCEPT_LANGUAGE", "en-US,en;q=0.9"),
+        }
+    )
+    return headers
+
+
+def _apply_client_profile(options: Dict[str, Any], client: str) -> Dict[str, Any]:
+    # Return a fresh copy with client-specific overrides to avoid mutating base options.
+    customized = copy.deepcopy(options)
+    youtube_args = customized.setdefault("extractor_args", {}).setdefault("youtube", {})
+
+    if client == "android":
+        customized["http_headers"] = _android_headers()
+        youtube_args["player_client"] = ["android"]
+    elif client == "ios":
+        customized["http_headers"] = _ios_headers()
+        youtube_args["player_client"] = ["ios"]
+    elif client == "default":
+        # No additional overrides; fall back to original desktop headers.
+        pass
+    else:
+        logger.debug("Unknown yt-dlp client override '%s'; using default options.", client)
+    return customized
+
+
+def _get_ytdl(client: str, *, stream: bool) -> yt_dlp.YoutubeDL:
+    key = (client, stream)
+    if key not in _YTDL_INSTANCE_CACHE:
+        base_options = STREAM_YTDL_BASE_OPTIONS if stream else YTDL_BASE_OPTIONS
+        effective_client = client or "default"
+        customized = _apply_client_profile(base_options, effective_client)
+        _YTDL_INSTANCE_CACHE[key] = yt_dlp.YoutubeDL(customized)
+    return _YTDL_INSTANCE_CACHE[key]
+
+
+def _iter_clients() -> Iterable[str]:
+    if not YTDL_CLIENT_SEQUENCE:
+        yield "android"
+        yield "default"
+        return
+    yield from YTDL_CLIENT_SEQUENCE
+
+
+def _extract_with_fallback(identifier: str, *, stream: bool) -> Any:
+    last_error: Optional[Exception] = None
+    for client in _iter_clients():
+        ydl = _get_ytdl(client, stream=stream)
+        try:
+            return ydl.extract_info(identifier, download=False)
+        except DownloadError as exc:
+            error_text = str(exc).lower()
+            if any(marker in error_text for marker in YTDL_BLOCKING_HINTS):
+                logger.warning(
+                    "yt-dlp client '%s' blocked by YouTube (%s). Trying next client.", client, error_text
+                )
+                last_error = exc
+                continue
+            raise
+        except Exception as exc:  # pragma: no cover - unexpected extractor failure
+            last_error = exc
+            logger.warning("yt-dlp client '%s' failed unexpectedly: %s", client, exc)
+            continue
+    if last_error:
+        raise last_error
+    raise RuntimeError("yt-dlp extraction failed with no available clients.")
+
 
 FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTS = "-vn"
-
-ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
-stream_ytdl = yt_dlp.YoutubeDL({**YTDL_OPTIONS, "extract_flat": False})
 
 
 def coerce_duration(value: Any) -> Optional[int]:
@@ -81,7 +202,7 @@ async def fetch_tracks(query: str, requester_id: int) -> List[Track]:
     loop = asyncio.get_event_loop()
 
     def _extract() -> List[Track]:
-        data = ytdl.extract_info(query, download=False)
+        data = _extract_with_fallback(query, stream=False)
         entries = data.get("entries") if isinstance(data, dict) and data.get("entries") else [data]
         tracks: List[Track] = []
         for entry in entries:
@@ -125,7 +246,7 @@ async def resolve_stream_url(track: Track) -> Optional[str]:
     loop = asyncio.get_running_loop()
 
     def _extract() -> Optional[str]:
-        data = stream_ytdl.extract_info(track.webpage_url, download=False)
+        data = _extract_with_fallback(track.webpage_url, stream=True)
         if isinstance(data, dict) and data.get("entries"):
             first = data["entries"][0]
         else:

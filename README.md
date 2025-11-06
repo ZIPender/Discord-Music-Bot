@@ -47,6 +47,12 @@ Invite the bot to your server with the `bot` and `applications.commands` scopes 
 
 > Slash commands may take up to a minute to appear the first time the bot joins a server (Discord-side caching).
 
+## Hosting Notes
+- The embedded `yt-dlp` configuration now defaults to impersonating YouTube's Android and iOS clients before falling back to the standard web client. This avoids the "Sign in to confirm you're not a bot" challenge that often impacts VPS or datacenter IP ranges.
+- You can tweak the fallback order via `YTDL_CLIENT_SEQUENCE=android,ios,default` (comma-separated). Set it in your shell or `.env` if you need to pin a specific client.
+- Optional overrides: `YTDL_ACCEPT_LANGUAGE`, `YTDL_ANDROID_USER_AGENT`, `YTDL_IOS_USER_AGENT`, and `YTDL_SOURCE_ADDRESS` (bind address for outgoing requests).
+- No cookie export or manual browser interaction is required for long-term hosting on headless Linux servers.
+
 ## Commands Overview
 - `/play <url|search>` – queue a song/playlist (YouTube or SoundCloud)
 - `/skip`, `/next`, `/previous`
