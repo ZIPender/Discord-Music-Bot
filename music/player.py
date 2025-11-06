@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import os
 import random
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -47,6 +52,15 @@ YTDL_CLIENT_SEQUENCE: Tuple[str, ...] = tuple(
 )
 
 _YTDL_INSTANCE_CACHE: Dict[Tuple[str, bool], yt_dlp.YoutubeDL] = {}
+# Public Piped instances occasionally rotate domains. Allow overrides.
+PIPED_BASE_URLS: Tuple[str, ...] = tuple(
+    host.strip().rstrip("/")
+    for host in os.getenv("PIPED_BASE_URLS", "https://piped.mha.fi,https://piped.video").split(",")
+    if host.strip()
+)
+PIPED_HTTP_TIMEOUT = float(os.getenv("PIPED_HTTP_TIMEOUT", "8.0"))
+ENABLE_PIPED_FALLBACK = os.getenv("ENABLE_PIPED_FALLBACK", "1") not in {"0", "false", "False"}
+PIPED_USER_AGENT = os.getenv("PIPED_USER_AGENT", "DiscordMusicBot/1.0 (+github.com/discordMusicBot)")
 
 
 def _android_headers() -> Dict[str, str]:
@@ -144,6 +158,191 @@ def _extract_with_fallback(identifier: str, *, stream: bool) -> Any:
     raise RuntimeError("yt-dlp extraction failed with no available clients.")
 
 
+def _is_block_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in YTDL_BLOCKING_HINTS)
+
+
+def _piped_request(path: str, params: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    if not ENABLE_PIPED_FALLBACK or not PIPED_BASE_URLS:
+        return None
+    params = params or {}
+    query = urllib.parse.urlencode(params)
+    for base in PIPED_BASE_URLS:
+        url = f"{base}{path}"
+        if query:
+            url = f"{url}?{query}"
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Accept-Language": DEFAULT_HEADERS.get("Accept-Language", "en-US,en;q=0.9"),
+                "User-Agent": PIPED_USER_AGENT,
+                "Referer": base,
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=PIPED_HTTP_TIMEOUT) as response:
+                if response.status != 200:
+                    continue
+                payload = response.read()
+        except (urllib.error.URLError, TimeoutError) as exc:
+            logger.debug("Piped request to %s failed: %s", base, exc)
+            continue
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            logger.debug("Invalid JSON from %s: %s", url, exc)
+            continue
+    return None
+
+
+YOUTUBE_VIDEO_ID_PATTERN = re.compile(
+    r"(?:v=|\/)([0-9A-Za-z_-]{11})(?:\?|&|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_video_id(query: str) -> Optional[str]:
+    if len(query) == 11 and re.match(r"^[0-9A-Za-z_-]{11}$", query):
+        return query
+    match = YOUTUBE_VIDEO_ID_PATTERN.search(query)
+    if match:
+        return match.group(1)
+    return None
+
+
+YOUTUBE_PLAYLIST_ID_PATTERN = re.compile(
+    r"(?:list=)([0-9A-Za-z_-]{10,})",
+    re.IGNORECASE,
+)
+
+
+def _extract_playlist_id(query: str) -> Optional[str]:
+    match = YOUTUBE_PLAYLIST_ID_PATTERN.search(query)
+    if match:
+        return match.group(1)
+    return None
+
+
+def _piped_audio_stream_url(data: Dict[str, Any]) -> Optional[str]:
+    streams = data.get("audioStreams") or []
+    if not isinstance(streams, list):
+        return None
+    best = None
+    best_bitrate = -1
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        url = stream.get("url")
+        bitrate = stream.get("bitrate") or 0
+        if url and isinstance(url, str) and bitrate > best_bitrate:
+            best = url
+            best_bitrate = bitrate
+    return best
+
+
+def _piped_track_from_watch(data: Dict[str, Any], requester_id: int) -> Optional[Track]:
+    stream_url = _piped_audio_stream_url(data)
+    if not stream_url:
+        return None
+    video_id = data.get("id")
+    webpage_url = data.get("url") or data.get("playerUrl")
+    if not webpage_url and video_id:
+        webpage_url = f"https://www.youtube.com/watch?v={video_id}"
+    title = data.get("title") or "Unknown title"
+    duration = coerce_duration(data.get("duration"))
+    thumbnail = data.get("thumbnailUrl") or data.get("thumbnail")
+    uploader = data.get("uploader")
+    return Track(
+        title=title,
+        webpage_url=webpage_url or stream_url,
+        stream_url=stream_url,
+        duration=duration,
+        thumbnail=thumbnail,
+        uploader=uploader,
+        source="YouTube (piped)",
+        requester_id=requester_id,
+    )
+
+
+def _piped_fetch_video(video_id: str, requester_id: int) -> Optional[Track]:
+    payload = _piped_request("/api/v1/watch", {"v": video_id})
+    if not payload:
+        return None
+    if payload.get("error"):
+        logger.debug("Piped watch error for %s: %s", video_id, payload.get("error"))
+        return None
+    payload.setdefault("id", video_id)
+    if "url" not in payload:
+        payload["url"] = f"https://www.youtube.com/watch?v={video_id}"
+    return _piped_track_from_watch(payload, requester_id)
+
+
+def _piped_fetch_playlist(playlist_id: str, requester_id: int) -> List[Track]:
+    playlist_payload = _piped_request(f"/api/v1/playlists/{playlist_id}")
+    if not playlist_payload:
+        return []
+    related = playlist_payload.get("relatedStreams") or []
+    tracks: List[Track] = []
+    for item in related:
+        if not isinstance(item, dict):
+            continue
+        video_id = _extract_video_id(item.get("url") or "")
+        if not video_id:
+            continue
+        track = _piped_fetch_video(video_id, requester_id)
+        if track:
+            tracks.append(track)
+    return tracks
+
+
+def _piped_search(query: str, requester_id: int) -> Optional[Track]:
+    search_payload = _piped_request("/api/v1/search", {"q": query, "filter": "videos"})
+    if not search_payload or not isinstance(search_payload, list):
+        return None
+    for item in search_payload:
+        if not isinstance(item, dict):
+            continue
+        video_id = item.get("url")
+        video_id = _extract_video_id(video_id or "")
+        if not video_id:
+            continue
+        return _piped_fetch_video(video_id, requester_id)
+    return None
+
+
+def _fetch_tracks_via_piped(query: str, requester_id: int) -> List[Track]:
+    video_id = _extract_video_id(query)
+    playlist_id = _extract_playlist_id(query)
+    if playlist_id:
+        playlist_tracks = _piped_fetch_playlist(playlist_id, requester_id)
+        if playlist_tracks:
+            return playlist_tracks
+    if video_id:
+        track = _piped_fetch_video(video_id, requester_id)
+        return [track] if track else []
+    track = _piped_search(query, requester_id)
+    return [track] if track else []
+
+
+def _resolve_stream_via_piped(track: Track) -> Optional[str]:
+    video_id = _extract_video_id(track.webpage_url)
+    if not video_id:
+        return None
+    refreshed = _piped_fetch_video(video_id, track.requester_id)
+    if refreshed and refreshed.stream_url:
+        # Update track metadata to keep it fresh for embeds.
+        track.stream_url = refreshed.stream_url
+        track.title = refreshed.title
+        track.thumbnail = refreshed.thumbnail
+        track.duration = refreshed.duration
+        track.uploader = refreshed.uploader
+        track.source = refreshed.source
+        return refreshed.stream_url
+    return None
+
+
 FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 FFMPEG_OPTS = "-vn"
 
@@ -202,7 +401,15 @@ async def fetch_tracks(query: str, requester_id: int) -> List[Track]:
     loop = asyncio.get_event_loop()
 
     def _extract() -> List[Track]:
-        data = _extract_with_fallback(query, stream=False)
+        try:
+            data = _extract_with_fallback(query, stream=False)
+        except Exception as exc:
+            if _is_block_error(exc):
+                piped_tracks = _fetch_tracks_via_piped(query, requester_id)
+                if piped_tracks:
+                    logger.info("Using Piped fallback for query '%s' with %d tracks.", query, len(piped_tracks))
+                    return piped_tracks
+            raise
         entries = data.get("entries") if isinstance(data, dict) and data.get("entries") else [data]
         tracks: List[Track] = []
         for entry in entries:
@@ -246,7 +453,15 @@ async def resolve_stream_url(track: Track) -> Optional[str]:
     loop = asyncio.get_running_loop()
 
     def _extract() -> Optional[str]:
-        data = _extract_with_fallback(track.webpage_url, stream=True)
+        try:
+            data = _extract_with_fallback(track.webpage_url, stream=True)
+        except Exception as exc:
+            if _is_block_error(exc):
+                stream = _resolve_stream_via_piped(track)
+                if stream:
+                    logger.info("Resolved stream via Piped for %s.", track.webpage_url)
+                    return stream
+            raise
         if isinstance(data, dict) and data.get("entries"):
             first = data["entries"][0]
         else:

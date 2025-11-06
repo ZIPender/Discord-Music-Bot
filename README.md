@@ -52,6 +52,7 @@ Invite the bot to your server with the `bot` and `applications.commands` scopes 
 - You can tweak the fallback order via `YTDL_CLIENT_SEQUENCE=android,ios,default` (comma-separated). Set it in your shell or `.env` if you need to pin a specific client.
 - Optional overrides: `YTDL_ACCEPT_LANGUAGE`, `YTDL_ANDROID_USER_AGENT`, `YTDL_IOS_USER_AGENT`, and `YTDL_SOURCE_ADDRESS` (bind address for outgoing requests).
 - No cookie export or manual browser interaction is required for long-term hosting on headless Linux servers.
+- If YouTube blocks every direct client, the bot automatically falls back to public Piped instances (`https://piped.mha.fi`, `https://piped.video`) to proxy metadata and audio streams. Override with `PIPED_BASE_URLS`, disable via `ENABLE_PIPED_FALLBACK=0`, or point to your own self-hosted instance for extra reliability.
 
 ## Commands Overview
 - `/play <url|search>` – queue a song/playlist (YouTube or SoundCloud)
