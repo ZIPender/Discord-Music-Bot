@@ -1,11 +1,12 @@
-# SonarQube analysis of the default branch on sonar.ziplab.win, after every push.
-# Installed by ZIPender/ziplab-sonarqube (onboard.py); change the template there, not here.
+# SonarQube analysis of the default branch on sonar.ziplab.win, after every push. A copy of
+# ZIPender/ziplab-sonarqube's .github/workflows/scanner.yml (a public repository can't call a
+# private one). Installed by onboard.py there; change it there, not here.
 name: SonarQube
 
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', '**.png', '**.jpg', '**.jpeg', '**.gif', '**.webp', '**.mp4', 'LICENSE']
+    paths-ignore: ['**.md', '**.png', '**.jpg', '**.jpeg', '**.gif', '**.webp', '**.mp4', '**.psd', 'LICENSE']
   workflow_dispatch:
 
 # A newer push cancels the analysis still running for an older one.
@@ -50,5 +51,6 @@ jobs:
             -Dsonar.projectKey=${{ github.event.repository.name }}
             -Dsonar.projectName=${{ github.event.repository.name }}
             -Dsonar.scanner.skipJreProvisioning=true
+            -Dsonar.qualitygate.wait=true
             -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/build/**,**/vendor/**,**/*.min.js
             ${{ steps.prep.outputs.args }}
