@@ -1,0 +1,54 @@
+# SonarQube analysis of the default branch on sonar.ziplab.win, after every push.
+# Installed by ZIPender/ziplab-sonarqube (onboard.py); change the template there, not here.
+name: SonarQube
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', '**.png', '**.jpg', '**.jpeg', '**.gif', '**.webp', '**.mp4', 'LICENSE']
+  workflow_dispatch:
+
+# A newer push cancels the analysis still running for an older one.
+concurrency:
+  group: sonarqube
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history, so SonarQube can tell new code from old
+          persist-credentials: false
+      - name: Prepare
+        id: prep
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          echo "version=$(curl -fsS "$SONAR_HOST_URL/api/server/version")" >> "$GITHUB_OUTPUT"
+          # Java sources need compiled classes; without a build, give the analyzer an empty folder.
+          if git ls-files -z '*.java' | grep -qz .; then
+            mkdir -p "$RUNNER_TEMP/no-classes"
+            echo "args=-Dsonar.java.binaries=$RUNNER_TEMP/no-classes" >> "$GITHUB_OUTPUT"
+          fi
+      # The analyzers come from sonar.ziplab.win: keep them until the server is upgraded.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.sonar/cache
+          key: sonar-${{ runner.os }}-${{ steps.prep.outputs.version }}
+      - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ github.event.repository.name }}
+            -Dsonar.projectName=${{ github.event.repository.name }}
+            -Dsonar.scanner.skipJreProvisioning=true
+            -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/build/**,**/vendor/**,**/*.min.js
+            ${{ steps.prep.outputs.args }}
